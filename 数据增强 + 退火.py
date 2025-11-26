@@ -11,7 +11,7 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 from sklearn.metrics import classification_report, confusion_matrix, roc_curve, auc
 import tensorflow as tf
-
+import random
 
 # 自定义退火Adam优化器
 class AnnealedAdam(Adam):
@@ -51,7 +51,6 @@ class AnnealedAdam(Adam):
         """更新温度"""
         self.T = max(self.T_min, self.T * self.anneal_rate)
         return self.T
-
 
 # 自定义回调，用于在每个epoch后更新温度
 class AnnealingCallback(tf.keras.callbacks.Callback):
@@ -174,7 +173,6 @@ def create_data_generators():
         shear_range=0.2,  # 剪切变换范围
         zoom_range=0.2,  # 随机缩放范围
         horizontal_flip=True,  # 水平翻转
-        fill_mode='nearest'  # 填充新创建像素的方法
     )
 
     # 验证集数据生成器（只进行归一化，不进行增强）
@@ -184,10 +182,8 @@ def create_data_generators():
 
 
 def train_model_with_augmentation(model, train_dataset, train_labels, val_dataset, val_labels):
-    # 创建数据生成器
     train_datagen, val_datagen = create_data_generators()
 
-    # 准备数据生成器
     train_generator = train_datagen.flow(
         train_dataset, train_labels,
         batch_size=64
@@ -198,44 +194,41 @@ def train_model_with_augmentation(model, train_dataset, train_labels, val_datase
         batch_size=64
     )
 
-    # 使用退火Adam优化器替代原来的Adam
+    # 使用更保守的退火参数
     annealed_adam = AnnealedAdam(
-        learning_rate=0.0001,  # 初始学习率（保持与原代码一致）
-        T0=1.0,  # 初始温度
-        T_min=0.01,  # 最小温度
-        anneal_rate=0.995  # 退火速率（每epoch衰减0.5%）
+        learning_rate=0.0001,
+        T0=1.0,
+        T_min=0.001,  # 降低最小温度
+        anneal_rate=0.998  # 减慢退火速度
     )
 
-    # 编译模型
     model.compile(optimizer=annealed_adam, loss='categorical_crossentropy', metrics=['accuracy'])
 
-    # 创建退火回调
     annealing_callback = AnnealingCallback(annealed_adam)
 
-    # 添加更多的回调函数
+    # 添加早停和学习率调度
     early_stopping = EarlyStopping(
         monitor='val_loss',
-        patience=15,
+        patience=24,  # 24个epoch没有改善就停止
         restore_best_weights=True,
         verbose=1
     )
 
     reduce_lr = ReduceLROnPlateau(
         monitor='val_loss',
-        factor=0.5,
-        patience=7,
+        factor=0.5,  # 学习率减半
+        patience=8,  # 8个epoch没有改善就降低学习率
         min_lr=1e-7,
         verbose=1
     )
 
-    # 训练模型（使用数据生成器和退火优化器）
     history = model.fit(
         train_generator,
         steps_per_epoch=len(train_dataset) // 64,
-        epochs=100,  # 增加epoch数，因为早停会提前结束
+        epochs=150,  # 增加最大epoch数
         validation_data=val_generator,
         validation_steps=len(val_dataset) // 64,
-        callbacks=[early_stopping, reduce_lr, annealing_callback]  # 添加退火回调
+        callbacks=[annealing_callback, early_stopping, reduce_lr]  # 添加多个回调
     )
 
     return model, history
@@ -300,7 +293,6 @@ def evaluate_model(model, history, val_dataset, val_labels, emotion_labels):
     plt.legend()
 
     plt.show()
-
 
 if __name__ == '__main__':
     # 设置数据集文件夹路径和图像尺寸大小
