@@ -129,48 +129,46 @@ def create_data_generators():
     return train_datagen, val_datagen
 
 
-def train_model_with_augmentation(model, train_dataset, train_labels, val_dataset, val_labels):
+def train_augmentation_model(model, train_dataset, train_labels, val_dataset, val_labels):
     # 创建数据生成器
     train_datagen, val_datagen = create_data_generators()
 
-    # 准备数据生成器
+    # 准备数据生成器 - 修正验证集生成器
     train_generator = train_datagen.flow(
         train_dataset, train_labels,
         batch_size=64
     )
 
+    # 验证集不需要数据增强，只进行流程化处理
     val_generator = val_datagen.flow(
         val_dataset, val_labels,
-        batch_size=64
+        batch_size=64,
+        shuffle=False  # 验证集不需要打乱
     )
 
-    # 编译模型
-    model.compile(optimizer=Adam(learning_rate=0.0001), loss='categorical_crossentropy', metrics=['accuracy'])
+    # 编译模型（固定学习率）
+    model.compile(
+        optimizer=Adam(learning_rate=0.0001),  # 明确设置固定学习率
+        loss='categorical_crossentropy',
+        metrics=['accuracy']
+    )
 
-    # 添加更多的回调函数
+    # 回调函数（仅保留早停）
     early_stopping = EarlyStopping(
         monitor='val_loss',
-        patience=15,
+        patience=20,
         restore_best_weights=True,
         verbose=1
     )
 
-    reduce_lr = ReduceLROnPlateau(
-        monitor='val_loss',
-        factor=0.5,
-        patience=7,
-        min_lr=1e-7,
-        verbose=1
-    )
-
-    # 训练模型（使用数据生成器）
+    # 训练模型（移除学习率调整回调）
     history = model.fit(
         train_generator,
         steps_per_epoch=len(train_dataset) // 64,
-        epochs=100,  # 增加epoch数，因为早停会提前结束
+        epochs=100,
         validation_data=val_generator,
         validation_steps=len(val_dataset) // 64,
-        callbacks=[early_stopping, reduce_lr]
+        callbacks=[early_stopping]  # 仅保留EarlyStopping
     )
 
     return model, history
