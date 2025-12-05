@@ -6,7 +6,7 @@ from tensorflow.keras.models import Sequential
 from tensorflow.keras.layers import Conv2D, MaxPooling2D, Flatten, Dense, Dropout, BatchNormalization
 from tensorflow.keras.regularizers import l2
 from tensorflow.keras.optimizers import Adam
-from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
+from tensorflow.keras.callbacks import EarlyStopping
 import matplotlib.pyplot as plt
 import seaborn as sns
 from sklearn.metrics import classification_report, confusion_matrix, roc_curve, auc
@@ -114,17 +114,17 @@ def create_vggnet16_model(input_shape=(48, 48, 1)):
 def create_data_generators():
     # 创建数据增强生成器
     train_datagen = ImageDataGenerator(
-        rotation_range=20,  # 随机旋转角度范围
-        width_shift_range=0.2,  # 水平平移范围
-        height_shift_range=0.2,  # 垂直平移范围
-        shear_range=0.2,  # 剪切变换范围
-        zoom_range=0.2,  # 随机缩放范围
-        horizontal_flip=True,  # 水平翻转
-        fill_mode='nearest'  # 填充新创建像素的方法
+        rotation_range=20,
+        width_shift_range=0.2,
+        height_shift_range=0.2,
+        shear_range=0.2,
+        zoom_range=0.2,
+        horizontal_flip=True,
+        fill_mode='nearest'  # 移除 rescale=1./255，因为数据已经归一化
     )
 
-    # 验证集数据生成器（只进行归一化，不进行增强）
-    val_datagen = ImageDataGenerator()
+    # 验证集数据生成器
+    val_datagen = ImageDataGenerator()  # 不进行数据增强
 
     return train_datagen, val_datagen
 
@@ -241,7 +241,11 @@ if __name__ == '__main__':
     image_size = (48, 48)
 
     # 提取数据集
+    print("Loading dataset...")
     train_dataset, train_labels, val_dataset, val_labels = extract_dataset(main_folder_path, image_size=image_size)
+
+    print(f"Training set size: {train_dataset.shape}")
+    print(f"Validation set size: {val_dataset.shape}")
 
     # 使用预定义模型
     model = create_vggnet16_model()
@@ -250,11 +254,15 @@ if __name__ == '__main__':
     model.summary()
 
     # 使用数据增强训练模型
-    trained_model, history = train_model_with_augmentation(model, train_dataset, train_labels, val_dataset, val_labels)
+    print("\n" + "=" * 60)
+    print("Training Augmentation Model...")
+    print("=" * 60)
+    trained_model, history = train_augmentation_model(model, train_dataset, train_labels, val_dataset, val_labels)
 
     # 评估训练好的模型
-    emotion_labels = {'neutral': 0, 'happy': 1, 'disgust': 2, 'suprise': 3, 'sad': 4}
+    emotion_labels = {'neutral': 0, 'happy': 1, 'disgust': 2, 'surprise': 3, 'sad': 4}
     evaluate_model(trained_model, history, val_dataset, val_labels, emotion_labels)
 
     # 保存训练好的模型
     trained_model.save('trained_model_with_augmentation.h5')
+    print("Model saved as 'trained_model_with_augmentation.h5'")

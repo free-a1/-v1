@@ -11,23 +11,30 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 from sklearn.metrics import classification_report, confusion_matrix, roc_curve, auc
 import tensorflow as tf
-import random
 
-# 自定义退火Adam优化器
+
+# 自定义退火Adam优化器（增强版）
 class AnnealedAdam(Adam):
     def __init__(self, learning_rate=0.001, beta_1=0.9, beta_2=0.999, epsilon=1e-7, amsgrad=False,
-                 T0=1.0, T_min=0.01, anneal_rate=0.995, name='AnnealedAdam', **kwargs):
+                 T0=1.0, T_min=0.01, anneal_rate=0.99, name='AnnealedAdam', **kwargs):
         super().__init__(learning_rate=learning_rate, beta_1=beta_1, beta_2=beta_2,
                          epsilon=epsilon, amsgrad=amsgrad, name=name, **kwargs)
         self.T = T0  # 当前温度
         self.T0 = T0  # 初始温度
         self.T_min = T_min  # 最小温度
         self.anneal_rate = anneal_rate  # 退火速率
-        self.initial_learning_rate = learning_rate  # 保存初始学习率
+        self.base_learning_rate = learning_rate  # 基础学习率（用于计算当前学习率）
+        self.current_base_lr = learning_rate  # 当前基础学习率（会被ReduceLROnPlateau修改）
+
+        # 添加学习率跟踪
+        self.learning_rate_tracking = []
 
     def _resource_apply_dense(self, grad, var, apply_state=None):
-        # 获取当前温度调整后的学习率
-        current_lr = self.initial_learning_rate * self.T
+        # 计算当前退火后的学习率
+        current_lr = self.current_base_lr * self.T
+
+        # 记录学习率
+        self.learning_rate_tracking.append(current_lr)
 
         # 创建临时变量来存储调整后的学习率
         var_device, var_dtype = var.device, var.dtype.base_dtype
@@ -37,6 +44,12 @@ class AnnealedAdam(Adam):
 
         # 调用父类的应用方法
         return super()._resource_apply_dense(grad, var, apply_state=coefficients)
+
+    def update_base_learning_rate(self, new_lr):
+        """更新基础学习率（供ReduceLROnPlateau调用）"""
+        self.current_base_lr = new_lr
+        self.base_learning_rate = new_lr
+        print(f"AnnealedAdam: Base learning rate updated to {new_lr}")
 
     def get_config(self):
         config = super().get_config()
@@ -49,20 +62,33 @@ class AnnealedAdam(Adam):
 
     def update_temperature(self):
         """更新温度"""
+        old_T = self.T
         self.T = max(self.T_min, self.T * self.anneal_rate)
-        return self.T
 
-# 自定义回调，用于在每个epoch后更新温度
+        # 计算实际学习率
+        actual_lr = self.current_base_lr * self.T
+
+        return old_T, self.T, actual_lr
+
+
+# 增强版退火回调
 class AnnealingCallback(tf.keras.callbacks.Callback):
     def __init__(self, annealed_optimizer):
         super().__init__()
         self.optimizer = annealed_optimizer
 
     def on_epoch_end(self, epoch, logs=None):
-        current_temp = self.optimizer.update_temperature()
-        if epoch % 10 == 0:  # 每10个epoch打印一次
-            print(
-                f"Epoch {epoch}: Temperature = {current_temp:.4f}, Effective LR = {self.optimizer.initial_learning_rate * current_temp:.6f}")
+        old_T, new_T, actual_lr = self.optimizer.update_temperature()
+
+        if epoch % 5 == 0 or epoch < 5:  # 每5个epoch打印一次，前5个epoch每次都打印
+            print(f"Epoch {epoch}: Temperature: {old_T:.4f} → {new_T:.4f}, "
+                  f"Base LR: {self.optimizer.current_base_lr:.6f}, "
+                  f"Effective LR: {actual_lr:.6f}")
+
+        # 记录学习率到logs
+        if logs is not None:
+            logs['lr'] = actual_lr
+            logs['temperature'] = new_T
 
 
 def extract_dataset(main_folder, image_size=(48, 48)):
@@ -167,21 +193,23 @@ def create_vggnet16_model(input_shape=(48, 48, 1)):
 def create_data_generators():
     # 创建数据增强生成器
     train_datagen = ImageDataGenerator(
-        rotation_range=20,  # 随机旋转角度范围
-        width_shift_range=0.2,  # 水平平移范围
-        height_shift_range=0.2,  # 垂直平移范围
-        shear_range=0.2,  # 剪切变换范围
-        zoom_range=0.2,  # 随机缩放范围
-        horizontal_flip=True,  # 水平翻转
+        rotation_range=20,
+        width_shift_range=0.2,
+        height_shift_range=0.2,
+        shear_range=0.2,
+        zoom_range=0.2,
+        horizontal_flip=True,
+        fill_mode='nearest'  # 移除 rescale=1./255，因为数据已经归一化
     )
 
-    # 验证集数据生成器（只进行归一化，不进行增强）
-    val_datagen = ImageDataGenerator()
+    # 验证集数据生成器
+    val_datagen = ImageDataGenerator()  # 不进行数据增强
 
     return train_datagen, val_datagen
 
 
-def train_model_with_augmentation(model, train_dataset, train_labels, val_dataset, val_labels):
+def train_annealing_model(model, train_dataset, train_labels, val_dataset, val_labels):
+    """训练数据增强+退火模型，优化退火与ReduceLROnPlateau的协同"""
     train_datagen, val_datagen = create_data_generators()
 
     train_generator = train_datagen.flow(
@@ -191,47 +219,71 @@ def train_model_with_augmentation(model, train_dataset, train_labels, val_datase
 
     val_generator = val_datagen.flow(
         val_dataset, val_labels,
-        batch_size=64
+        batch_size=64,
+        shuffle=False
     )
 
-    # 使用更保守的退火参数
+    # 优化1：调整退火参数，使其与ReduceLROnPlateau互补
     annealed_adam = AnnealedAdam(
         learning_rate=0.0001,
-        T0=1.0,
-        T_min=0.001,  # 降低最小温度
-        anneal_rate=0.998  # 减慢退火速度
+        T0=1.0,  # 初始温度
+        T_min=0.01,  # 最低温度 - 不降得太低，给ReduceLROnPlateau留空间
+        anneal_rate=0.99  # 每epoch降温1%
     )
 
     model.compile(optimizer=annealed_adam, loss='categorical_crossentropy', metrics=['accuracy'])
 
     annealing_callback = AnnealingCallback(annealed_adam)
 
-    # 添加早停和学习率调度
-    early_stopping = EarlyStopping(
-        monitor='val_loss',
-        patience=24,  # 24个epoch没有改善就停止
-        restore_best_weights=True,
-        verbose=1
-    )
-
+    # 优化2：调整ReduceLROnPlateau参数，使其与退火互补
     reduce_lr = ReduceLROnPlateau(
         monitor='val_loss',
         factor=0.5,  # 学习率减半
-        patience=8,  # 8个epoch没有改善就降低学习率
-        min_lr=1e-7,
+        patience=10,  # 增加耐心值
+        min_lr=1e-6,  # 设置更小的最小学习率
+        verbose=1,
+        mode='min'
+    )
+
+    # 优化3：添加模型检查点回调
+    checkpoint = tf.keras.callbacks.ModelCheckpoint(
+        'best_annealing_model.h5',
+        monitor='val_accuracy',
+        save_best_only=True,
+        save_weights_only=False,
+        mode='max',
         verbose=1
     )
 
+    # 优化4：调整早停策略
+    early_stopping = EarlyStopping(
+        monitor='val_loss',
+        patience=30,  # 增加耐心值
+        restore_best_weights=True,
+        verbose=1,
+        mode='min'
+    )
+
+    # 训练模型
     history = model.fit(
         train_generator,
         steps_per_epoch=len(train_dataset) // 64,
-        epochs=150,  # 增加最大epoch数
+        epochs=200,
         validation_data=val_generator,
         validation_steps=len(val_dataset) // 64,
-        callbacks=[annealing_callback, early_stopping, reduce_lr]  # 添加多个回调
+        callbacks=[annealing_callback, reduce_lr, early_stopping, checkpoint],
+        verbose=1
     )
 
-    return model, history
+    # 加载最佳模型
+    try:
+        best_model = tf.keras.models.load_model('best_annealing_model.h5',
+                                                custom_objects={'AnnealedAdam': AnnealedAdam})
+        print("Loaded best annealing model from checkpoint")
+        return best_model, history
+    except Exception as e:
+        print(f"Could not load best model: {e}. Using final model instead.")
+        return model, history
 
 
 def evaluate_model(model, history, val_dataset, val_labels, emotion_labels):
@@ -294,13 +346,18 @@ def evaluate_model(model, history, val_dataset, val_labels, emotion_labels):
 
     plt.show()
 
+
 if __name__ == '__main__':
     # 设置数据集文件夹路径和图像尺寸大小
     main_folder_path = 'dataset'
     image_size = (48, 48)
 
     # 提取数据集
+    print("Loading dataset...")
     train_dataset, train_labels, val_dataset, val_labels = extract_dataset(main_folder_path, image_size=image_size)
+
+    print(f"Training set size: {train_dataset.shape}")
+    print(f"Validation set size: {val_dataset.shape}")
 
     # 使用预定义模型
     model = create_vggnet16_model()
@@ -309,7 +366,10 @@ if __name__ == '__main__':
     model.summary()
 
     # 使用数据增强和退火优化器训练模型
-    trained_model, history = train_model_with_augmentation(model, train_dataset, train_labels, val_dataset, val_labels)
+    print("\n" + "=" * 60)
+    print("Training Augmentation + Annealing Model...")
+    print("=" * 60)
+    trained_model, history = train_annealing_model(model, train_dataset, train_labels, val_dataset, val_labels)
 
     # 评估训练好的模型
     emotion_labels = {'neutral': 0, 'happy': 1, 'disgust': 2, 'surprise': 3, 'sad': 4}
@@ -317,3 +377,9 @@ if __name__ == '__main__':
 
     # 保存训练好的模型
     trained_model.save('trained_model_with_augmentation_and_annealed_adam.h5')
+    print("Model saved as 'trained_model_with_augmentation_and_annealed_adam.h5'")
+
+    # 删除临时检查点文件
+    if os.path.exists('best_annealing_model.h5'):
+        os.remove('best_annealing_model.h5')
+        print("Temporary checkpoint file removed.")
